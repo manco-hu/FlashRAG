@@ -1,0 +1,118 @@
+--- a/host/fpga_query_worker.cpp
++++ b/host/fpga_query_worker.cpp
+@@ -5,6 +5,7 @@
+ #include <xrt/xrt_kernel.h>
+ 
+ #include <fcntl.h>
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -96,13 +97,48 @@
+     uint32_t id;
+ };
+ 
++// The 2021.2 PCIe userptr driver keeps a scatterlist for the life of the BO.
++// Allocate a dedicated shared mapping and lock it before registering the pages.
++// Declare the mapping first so XRT releases the BO before munmap unlocks it.
++class LockedMapping {
++public:
++    explicit LockedMapping(size_t bytes) : length_(bytes) {
++        address_ = ::mmap(nullptr, length_, PROT_READ | PROT_WRITE,
++                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++        if (address_ == MAP_FAILED) {
++            throw std::system_error(errno, std::generic_category(), "map XRT host buffer");
++        }
++        if (::mlock(address_, length_) != 0) {
++            const int code = errno;
++            ::munmap(address_, length_);
++            throw std::system_error(code, std::generic_category(),
++                                    "mlock XRT host buffer (check ulimit -l)");
++        }
++    }
++    LockedMapping(const LockedMapping&) = delete;
++    LockedMapping& operator=(const LockedMapping&) = delete;
++    ~LockedMapping() { ::munmap(address_, length_); }
++    void* data() const { return address_; }
++private:
++    const size_t length_;
++    void* address_;
++};
++
++struct LockedBuffer {
++    LockedMapping mapping;
++    xrt::bo bo;
++
++    LockedBuffer(const xrt::device& device, size_t bytes, xrt::memory_group group)
++        : mapping(bytes), bo(device, mapping.data(), bytes, group) {}
++};
++
+ struct OutputBuffers {
+     OutputBuffers(const xrt::device& device, const xrt::kernel& kernel, uint32_t max_records)
+         : records(device, max_records * sizeof(uint32_t), kernel.group_id(6)),
+           result(device, result_words * sizeof(uint32_t), kernel.group_id(7)),
+-          records_view(records.map<uint32_t*>()), result_view(result.map<uint32_t*>()) {}
++          records_view(records.bo.map<uint32_t*>()), result_view(result.bo.map<uint32_t*>()) {}
+ 
+-    xrt::bo records, result;
++    LockedBuffer records, result;
+     uint32_t* records_view;
+     uint32_t* result_view;
+ };
+@@ -255,13 +291,17 @@
+     std::vector<bool> hits(max_batch_lists);
+     ShardCache cache(cache_capacity);
+     std::array<float, levels> thresholds;
+-    xrt::bo lut_bo(device, luts.size() * sizeof(float), kernel.group_id(1));
+-    xrt::bo thresholds_bo(device, sizeof(thresholds), kernel.group_id(2));
+-    xrt::bo desc_bo(device, desc.size() * sizeof(uint32_t), kernel.group_id(3));
++    LockedBuffer lut_buffer(device, luts.size() * sizeof(float), kernel.group_id(1));
++    LockedBuffer thresholds_buffer(device, sizeof(thresholds), kernel.group_id(2));
++    LockedBuffer desc_buffer(device, desc.size() * sizeof(uint32_t), kernel.group_id(3));
++    auto& lut_bo = lut_buffer.bo;
++    auto& thresholds_bo = thresholds_buffer.bo;
++    auto& desc_bo = desc_buffer.bo;
+     std::array<OutputBuffers, 2> outputs{
+         OutputBuffers(device, kernel, capacity / code_bytes),
+         OutputBuffers(device, kernel, capacity / code_bytes),
+     };
++    std::cerr << "Using locked shared DMA buffers and per-launch result sentinel\n";
+     const char* diagnostic = std::getenv("SMARTSSD_VERIFY_TRANSFERS");
+     const bool verify_transfers = diagnostic && std::string(diagnostic) == "1";
+     size_t next_output = 0;
+@@ -426,14 +466,15 @@
+                 }
+                 const uint32_t poison = pack(levels - 1, poison_list, max_rows_per_list - 1);
+                 std::fill_n(output.records_view, rows, poison);
+-                std::fill_n(output.result_view, result_words, UINT32_MAX);
+-                output.records.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * sizeof(uint32_t), 0);
+-                output.result.sync(XCL_BO_SYNC_BO_TO_DEVICE);
++                output.records.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * sizeof(uint32_t), 0);
+             }
++            // Zero matches is legal. Force a fresh header even on the normal path.
++            std::fill_n(output.result_view, result_words, UINT32_MAX);
++            output.result.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+             durations[1] += elapsed_ms(start);
+             start = Clock::now();
+             auto run = kernel(input, lut_bo, thresholds_bo, desc_bo, count, rows,
+-                              output.records, output.result);
++                              output.records.bo, output.result.bo);
+             if (run.wait() != ERT_CMD_STATE_COMPLETED) {
+                 throw std::runtime_error("FPGA kernel did not complete");
+             }
+@@ -442,13 +483,13 @@
+         };
+         auto read_output = [&](OutputBuffers& output, const char* attempt) {
+             const auto start = Clock::now();
+-            output.result.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
++            output.result.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+             const auto* result = output.result_view;
+             written_count = result[written];
+             const bool bad_header = result[status] || written_count > rows || written_count != result[matched];
+             uint32_t bad_records = 0;
+             if (!bad_header && written_count) {
+-                output.records.sync(XCL_BO_SYNC_BO_FROM_DEVICE, written_count * sizeof(uint32_t), 0);
++                output.records.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, written_count * sizeof(uint32_t), 0);
+                 uint32_t last_order = 0;
+                 uint32_t last_row = 0;
+                 bool first = true;
