@@ -1,0 +1,19 @@
+--- a/nvdisplay/kernel-open/conftest.sh
++++ b/nvdisplay/kernel-open/conftest.sh
+@@ -314,10 +314,12 @@
+     #
+ 
+     SYMBOL="$1"
+-    TAB='	'
+-
+-    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_SYMBOL.*\$" \
+-               "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
++    SYMVERS="${NV_DISPLAY_CONFTEST_SYMVERS:-$OUTPUT/Module.symvers}"
++
++    if awk -F '\t' -v symbol="$SYMBOL" '
++        $2 == symbol && $4 ~ /^EXPORT_SYMBOL/ { found = 1 }
++        END { exit !found }
++    ' "$SYMVERS"; then
+         echo "#define NV_IS_EXPORT_SYMBOL_PRESENT_$SYMBOL 1" |
+             append_conftest "symbols"
+     else

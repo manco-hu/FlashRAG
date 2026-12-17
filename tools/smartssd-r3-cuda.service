@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore missing Tegra DRM clients on SmartSSD P2P R3
+ConditionKernelVersion=5.15.199-tegra-smartssd-p2p-r3
+ConditionKernelCommandLine=smartssd_stability=1
+After=systemd-modules-load.service smartssd-r3-display.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/smartssd-r3/restore-r3-cuda.sh --boot
+TimeoutStartSec=45
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

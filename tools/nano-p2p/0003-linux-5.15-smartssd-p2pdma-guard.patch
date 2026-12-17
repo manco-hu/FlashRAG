@@ -1,0 +1,84 @@
+--- a/drivers/pci/Kconfig
++++ b/drivers/pci/Kconfig
+@@ -164,6 +164,7 @@
+ config PCI_P2PDMA
+ 	bool "PCI peer-to-peer transfer support"
+ 	depends on ZONE_DEVICE
++	select DEV_PAGEMAP_OPS
+ 	select GENERIC_ALLOCATOR
+ 	help
+ 	  Enableѕ drivers to do PCI peer-to-peer transactions to and from
+--- a/drivers/pci/p2pdma.c
++++ b/drivers/pci/p2pdma.c
+@@ -37,6 +37,7 @@
+ 	struct dev_pagemap pgmap;
+ 	struct pci_dev *provider;
+ 	u64 bus_offset;
++	bool peer_bus_only;
+ };
+ 
+ static struct pci_p2pdma_pagemap *to_p2p_pgmap(struct dev_pagemap *pgmap)
+@@ -287,9 +288,20 @@
+ 	p2p_pgmap->bus_offset = pci_bus_address(provider, bar) -
+ 		pci_resource_start(provider, bar);
+ 
++	p2p_pgmap->peer_bus_only = true;
+ 	addr = devm_memremap_pages(dev, pgmap);
+-	if (IS_ERR(addr))
++	if (IS_ERR(addr)) {
+ 		devm_kfree(dev, p2p_pgmap);
++		return addr;
++	}
++
++	if (!is_pci_p2pdma_page(pfn_to_page(PHYS_PFN(start)))) {
++		dev_err(dev, "PCI P2PDMA BAR pages cannot be classified\n");
++		devm_memunmap_pages(dev, pgmap);
++		devm_kfree(dev, p2p_pgmap);
++		return ERR_PTR(-EOPNOTSUPP);
++	}
++
+ 	return addr;
+ }
+ EXPORT_SYMBOL_GPL(devm_pci_p2pdma_map_bar_range);
+@@ -960,10 +972,17 @@
+ int pci_p2pdma_map_sg_attrs(struct device *dev, struct scatterlist *sg,
+ 		int nents, enum dma_data_direction dir, unsigned long attrs)
+ {
+-	struct pci_p2pdma_pagemap *p2p_pgmap =
+-		to_p2p_pgmap(sg_page(sg)->pgmap);
+-
+-	switch (pci_p2pdma_map_type(sg_page(sg)->pgmap, dev)) {
++	struct dev_pagemap *pgmap = sg_page(sg)->pgmap;
++	struct pci_p2pdma_pagemap *p2p_pgmap = to_p2p_pgmap(pgmap);
++	enum pci_p2pdma_map_type type = pci_p2pdma_map_type(pgmap, dev);
++
++	if (p2p_pgmap->peer_bus_only && type != PCI_P2PDMA_MAP_BUS_ADDR) {
++		dev_warn_ratelimited(dev, "PCI P2PDMA: no on-switch route to %s\n",
++				     pci_name(p2p_pgmap->provider));
++		return 0;
++	}
++
++	switch (type) {
+ 	case PCI_P2PDMA_MAP_THRU_HOST_BRIDGE:
+ 		return dma_map_sg_attrs(dev, sg, nents, dir, attrs);
+ 	case PCI_P2PDMA_MAP_BUS_ADDR:
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -849,12 +849,15 @@
+ 	if (!iod->nents)
+ 		goto out_free_sg;
+ 
+-	if (is_pci_p2pdma_page(sg_page(iod->sg)))
++	if (is_pci_p2pdma_page(sg_page(iod->sg))) {
+ 		nr_mapped = pci_p2pdma_map_sg_attrs(dev->dev, iod->sg,
+ 				iod->nents, rq_dma_dir(req), DMA_ATTR_NO_WARN);
+-	else
++		if (!nr_mapped)
++			ret = BLK_STS_IOERR;
++	} else {
+ 		nr_mapped = dma_map_sg_attrs(dev->dev, iod->sg, iod->nents,
+ 					     rq_dma_dir(req), DMA_ATTR_NO_WARN);
++	}
+ 	if (!nr_mapped)
+ 		goto out_free_sg;
+ 

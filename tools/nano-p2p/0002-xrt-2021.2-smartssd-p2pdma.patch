@@ -1,0 +1,150 @@
+--- a/core/pcie/driver/linux/xocl/subdev/p2p.c
++++ b/core/pcie/driver/linux/xocl/subdev/p2p.c
+@@ -49,7 +49,7 @@
+ #endif
+ 
+ #if defined(P2P_API_V3)
+-#warning "P2P not ported to Linux kernel 5.10"
++#include <linux/pci-p2pdma.h>
+ #endif
+ 
+ #if defined(P2P_API_V1) || defined(P2P_API_V2)
+@@ -217,6 +217,7 @@
+ 	return false;
+ }
+ 
++#if !defined(P2P_API_V3)
+ static void p2p_percpu_ref_release(struct percpu_ref *ref)
+ {
+ 	struct p2p_mem_chunk *chk =
+@@ -264,6 +265,8 @@
+ 	wait_for_completion(&chk->xpmc_comp);
+ 	percpu_ref_exit(ref);
+ }
++#endif
++
+ static void p2p_mem_chunk_release(struct p2p *p2p, struct p2p_mem_chunk *chk)
+ {
+ //	struct pci_dev *pdev = XOCL_PL_TO_PCI_DEV(p2p->pdev);
+@@ -276,7 +279,7 @@
+ 	 * ref == 0. Since we've already cleaned up during reservation error
+ 	 * handling, nothing needs to be done now.
+ 	 */
+-	if (chk->xpmc_ref == 0 && !chk->xpmc_va)
++	if (WARN_ON_ONCE(chk->xpmc_ref < 0) || !chk->xpmc_va)
+ 		return;
+ 
+ 	if (chk->xpmc_ref > 0)
+@@ -312,6 +315,45 @@
+ 		chk->xpmc_pa, chk->xpmc_pa + chk->xpmc_size, chk->xpmc_ref);
+ }
+ 
++#if defined(P2P_API_V3)
++static int p2p_mem_chunk_reserve(struct p2p *p2p, struct p2p_mem_chunk *chk)
++{
++#if IS_ENABLED(CONFIG_PCI_P2PDMA)
++	struct device *dev = &p2p->pdev->dev;
++	struct pci_dev *provider = XOCL_PL_TO_PCI_DEV(p2p->pdev);
++	u64 offset = chk->xpmc_pa - pci_resource_start(provider, p2p->p2p_bar_idx);
++	void *group, *mapping;
++	int ret;
++
++	if (chk->xpmc_va) {
++		chk->xpmc_ref++;
++		return 0;
++	}
++
++	group = devres_open_group(dev, NULL, GFP_KERNEL);
++	if (!group)
++		return -ENOMEM;
++
++	mapping = devm_pci_p2pdma_map_bar_range(dev, provider,
++					       p2p->p2p_bar_idx, offset,
++					       chk->xpmc_size);
++	if (IS_ERR(mapping)) {
++		ret = PTR_ERR(mapping);
++		devres_release_group(dev, group);
++		p2p_err(p2p, "map P2P BAR offset 0x%llx failed: %d", offset, ret);
++		return ret;
++	}
++
++	devres_close_group(dev, group);
++	chk->xpmc_res_grp = group;
++	chk->xpmc_va = mapping;
++	chk->xpmc_ref = 1;
++	return 0;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++#else
+ static int p2p_mem_chunk_reserve(struct p2p *p2p, struct p2p_mem_chunk *chk)
+ {
+ //	struct pci_dev *pdev = XOCL_PL_TO_PCI_DEV(p2p->pdev);
+@@ -429,7 +471,13 @@
+ 			chk->xpmc_va = NULL;
+ 		}
+ 		p2p_err(p2p, "reserve p2p chunk failed, releasing");
+-		p2p_mem_chunk_release(p2p, chk);
++		if (chk->xpmc_va) {
++			p2p_mem_chunk_release(p2p, chk);
++		} else {
++			devres_release_group(dev, chk->xpmc_res_grp);
++			chk->xpmc_res_grp = NULL;
++			chk->xpmc_ref = 0;
++		}
+ 		ret = ret ? ret : -ENOMEM;
+ 	}
+ 
+@@ -440,6 +488,7 @@
+ 
+ 	return ret;
+ }
++#endif
+ 
+ static int p2p_rbar_len(struct p2p *p2p, ulong *rbar_sz)
+ {
+@@ -724,7 +773,10 @@
+ 	long i, ret = 0;
+ 
+ 	/* Make sure P2P is init'ed before we do anything. */
+-	if (p2p->p2p_mem_chunk_num == 0)
++	if (!sz)
++		return 0;
++	if (start_index >= p2p->p2p_mem_chunk_num ||
++	    num_chunks > p2p->p2p_mem_chunk_num - start_index)
+ 		return -EINVAL;
+ 
+ 	for (i = start_index; i < start_index + num_chunks; i++) {
+@@ -739,8 +791,8 @@
+ 
+ 	/* Undo reserve, if failed. */
+ 	if (ret) {
+-		for (chk--; chk + 1 != p2p->p2p_mem_chunks; chk--)
+-			p2p_mem_chunk_release(p2p, chk);
++		while (i > start_index)
++			p2p_mem_chunk_release(p2p, &chk[--i]);
+ 	} else {
+ 		if (reserve)
+ 			p2p->p2p_mem_chunk_ref += num_chunks;
+--- a/core/pcie/driver/linux/xocl/userpf/xocl_drm.c
++++ b/core/pcie/driver/linux/xocl/userpf/xocl_drm.c
+@@ -276,11 +276,16 @@
+ 		return VM_FAULT_SIGBUS;
+ 
+ 	num_pages = DIV_ROUND_UP(xobj->base.size, PAGE_SIZE);
+-	if (page_offset > num_pages)
++	if (page_offset >= num_pages)
+ 		return VM_FAULT_SIGBUS;
+ 
+ 	if (xocl_bo_p2p(xobj)) {
+-#ifdef RHEL_RELEASE_VERSION
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
++		pfn_t pfn = phys_to_pfn_t(page_to_phys(xobj->pages[page_offset]),
++					 PFN_MAP | PFN_DEV);
++
++		ret = vmf_insert_mixed(vma, vmf_address, pfn);
++#elif defined(RHEL_RELEASE_VERSION)
+ 		pfn_t pfn;
+ 		pfn = phys_to_pfn_t(page_to_phys(xobj->pages[page_offset]), PFN_MAP|PFN_DEV);
+ #if RHEL_RELEASE_CODE < RHEL_RELEASE_VERSION(8, 2)

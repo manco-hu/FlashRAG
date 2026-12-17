@@ -1,0 +1,24 @@
+{
+  "nprobe": 128,
+  "sample_rows_per_list": 32,
+  "calibration_queries": 24,
+  "held_out_queries": 100,
+  "thresholds": {
+    "sample": {
+      "calibrated_threshold_multipliers": [
+        0.8784840703010559,
+        0.8858749270439148,
+        0.8955009579658508,
+        0.9082162976264954
+      ]
+    },
+    "centroid": {
+      "calibrated_threshold_multipliers": [
+        1.06316077709198,
+        1.0736768245697021,
+        1.089803695678711,
+        1.101339340209961
+      ]
+    }
+  }
+}

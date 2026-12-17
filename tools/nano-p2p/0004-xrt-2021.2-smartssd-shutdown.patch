@@ -1,0 +1,189 @@
+--- a/core/pcie/driver/linux/xocl/xocl_drv.h
++++ b/core/pcie/driver/linux/xocl/xocl_drv.h
+@@ -2019,19 +2019,21 @@
+ static inline void xocl_queue_destroy(xdev_handle_t xdev_hdl)
+ {
+ 	struct xocl_dev_core *xdev = XDEV(xdev_hdl);
++	struct workqueue_struct *wq;
+ 	int i;
+ 
++	/* Workers may enqueue more work. Detach before waiting for them. */
+ 	mutex_lock(&xdev->wq_lock);
+-	if (xdev->wq) {
+-		for (i = 0; i < XOCL_WORK_NUM; i++) {
+-			cancel_delayed_work_sync(&xdev->works[i].work);
+-			flush_delayed_work(&xdev->works[i].work);
+-		}
+-		flush_workqueue(xdev->wq);
+-		destroy_workqueue(xdev->wq);
+-		xdev->wq = NULL;
+-	}
++	wq = xdev->wq;
++	xdev->wq = NULL;
+ 	mutex_unlock(&xdev->wq_lock);
++
++	if (!wq)
++		return;
++
++	for (i = 0; i < XOCL_WORK_NUM; i++)
++		cancel_delayed_work_sync(&xdev->works[i].work);
++	destroy_workqueue(wq);
+ }
+ 
+ static inline struct kernel_info *
+--- a/core/pcie/driver/linux/xocl/mgmtpf/mgmt-core.c
++++ b/core/pcie/driver/linux/xocl/mgmtpf/mgmt-core.c
+@@ -511,7 +511,8 @@
+ 	bool tripped, latched = false;
+ 	int err;
+ 
+-	if (!health_check)
++	if (!health_check || system_state > SYSTEM_RUNNING ||
++	    pci_channel_offline(lro->core.pdev))
+ 		return 0;
+ 
+ 	(void) xocl_xmc_sensor_status(lro);
+@@ -1394,6 +1395,25 @@
+ 	return rc;
+ }
+ 
++/* Quiesce MMIO users while the upstream PCIe controller is still up. */
++static void xclmgmt_shutdown(struct pci_dev *pdev)
++{
++	struct xclmgmt_dev *lro = pci_get_drvdata(pdev);
++	int ret;
++
++	if (!lro)
++		return;
++
++	xocl_drvinst_set_offline(lro, true);
++	xocl_queue_destroy(lro);
++	xocl_thread_stop(lro);
++	ret = xocl_subdev_offline_by_id(lro, XOCL_SUBDEV_MAILBOX);
++	if (ret)
++		dev_warn(&pdev->dev, "SmartSSD shutdown: mailbox offline failed: %d\n", ret);
++	else
++		dev_info(&pdev->dev, "SmartSSD shutdown: management health and mailbox stopped\n");
++}
++
+ static void xclmgmt_remove(struct pci_dev *pdev)
+ {
+ 	struct xclmgmt_dev *lro;
+@@ -1484,6 +1504,7 @@
+ 	.id_table = pci_ids,
+ 	.probe = xclmgmt_probe,
+ 	.remove = xclmgmt_remove,
++	.shutdown = xclmgmt_shutdown,
+ 	/* resume, suspend are optional */
+ 	.err_handler = &xclmgmt_err_handler,
+ };
+--- a/core/pcie/driver/linux/xocl/userpf/xocl_drv.c
++++ b/core/pcie/driver/linux/xocl/userpf/xocl_drv.c
+@@ -524,6 +524,9 @@
+ 	struct xocl_dev *xdev = container_of(_work,
+ 			struct xocl_dev, core.works[_work->op]);
+ 	struct xocl_dev *buddy_xdev = xdev;
++
++	if (system_state > SYSTEM_RUNNING)
++		return;
+ 
+ 	if (XDEV(xdev)->shutdown && _work->op != XOCL_WORK_ONLINE) {
+ 		xocl_xdev_info(xdev, "device is shutdown please hotplug");
+@@ -1075,6 +1078,25 @@
+ 		identify_bar_legacy(xdev);
+ }
+ 
++static void xocl_userpf_shutdown(struct pci_dev *pdev)
++{
++	struct xocl_dev *xdev = pci_get_drvdata(pdev);
++	int ret;
++
++	if (!xdev)
++		return;
++
++	xocl_drvinst_set_offline(xdev, true);
++	if (xdev->core.drm)
++		xocl_drvinst_set_offline(xdev->core.drm, true);
++	xocl_queue_destroy(xdev);
++	ret = xocl_subdev_offline_by_id(xdev, XOCL_SUBDEV_MAILBOX);
++	if (ret)
++		dev_warn(&pdev->dev, "SmartSSD shutdown: mailbox offline failed: %d\n", ret);
++	else
++		dev_info(&pdev->dev, "SmartSSD shutdown: user mailbox stopped\n");
++}
++
+ void xocl_userpf_remove(struct pci_dev *pdev)
+ {
+ 	struct xocl_dev		*xdev;
+@@ -1772,6 +1794,7 @@
+ 	.id_table = pciidlist,
+ 	.probe = xocl_userpf_probe,
+ 	.remove = xocl_userpf_remove,
++	.shutdown = xocl_userpf_shutdown,
+ 	.err_handler = &xocl_err_handler,
+ };
+ 
+--- a/core/pcie/driver/linux/xocl/subdev/mailbox.c
++++ b/core/pcie/driver/linux/xocl/subdev/mailbox.c
+@@ -661,6 +661,9 @@
+ 	struct mailbox_channel *ch = from_timer(ch, t, mbc_timer);
+ #endif
+ 
++	if (test_bit(MBXCS_BIT_STOP, &ch->mbc_state))
++		return;
++
+ 	MBX_VERBOSE(ch->mbc_parent, "%s tick", ch_name(ch));
+ 
+ 	ch->polling_count++;
+@@ -680,7 +683,9 @@
+ 
+ 	mutex_lock(&ch->mbc_mutex);
+ 
+-	if (test_bit(MBXCS_BIT_POLL_MODE, &ch->mbc_state)) {
++	if (test_bit(MBXCS_BIT_STOP, &ch->mbc_state)) {
++		on = false;
++	} else if (test_bit(MBXCS_BIT_POLL_MODE, &ch->mbc_state)) {
+ 		on = true;
+ 	} else {
+ 		list_for_each_safe(pos, n, &ch->mbc_msgs) {
+@@ -1076,6 +1081,7 @@
+ 	mutex_lock(&ch->mbc_mutex);
+ 	set_bit(MBXCS_BIT_STOP, &ch->mbc_state);
+ 	mutex_unlock(&ch->mbc_mutex);
++	del_timer_sync(&ch->mbc_timer);
+ 
+ 	if (ch->mbc_wq) {
+ 		complete(&ch->mbc_worker);
+@@ -1096,8 +1102,6 @@
+ 
+ 	while ((msg = chan_msg_dequeue(ch, INVALID_MSG_ID)) != NULL)
+ 		msg_done(msg, -ESHUTDOWN);
+-
+-	del_timer_sync(&ch->mbc_timer);
+ 
+ 	mutex_destroy(&ch->mbc_mutex);
+ 	mutex_destroy(&ch->sw_chan_mutex);
+@@ -1397,7 +1401,8 @@
+ 	bool eom = false, read_hw = false, recvd = false;
+ 	u32 st = mailbox_reg_rd(mbx, &mbx->mbx_regs->mbr_status);
+ 
+-	mailbox_dbg_collect(mbx, MAILBOX_RCV_POLL_REC);
++	if (st != U32_MAX)
++		mailbox_dbg_collect(mbx, MAILBOX_RCV_POLL_REC);
+ 	/* Check if a packet is ready for reading. */
+ 	if (st == 0xffffffff) {
+ 		/* Device is still being reset. */
+--- a/core/pcie/driver/linux/xocl/subdev/xmc_u2.c
++++ b/core/pcie/driver/linux/xocl/subdev/xmc_u2.c
+@@ -4160,6 +4160,11 @@
+ 		 * So, check if kernel clocks have been stopped.
+ 		 */
+ 		status = READ_RUNTIME_CS(xmc, XMC_CLOCK_SCALING_CLOCK_STATUS_REG);
++		if (status == U32_MAX) {
++			dev_warn_ratelimited(&pdev->dev,
++					     "XMC clock status unavailable\n");
++			return;
++		}
+ 
+ 		if (status & XMC_CLOCK_SCALING_CLOCK_STATUS_CLKS_LOW) {
+ 			val = READ_RUNTIME_CS(xmc, XMC_CLOCK_SCALING_TEMP_REG);

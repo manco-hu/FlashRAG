@@ -1,0 +1,263 @@
+--- a/drivers/pci/p2pdma.c
++++ b/drivers/pci/p2pdma.c
+@@ -235,6 +235,64 @@
+ 	return error;
+ }
+ EXPORT_SYMBOL_GPL(pci_p2pdma_add_resource);
++
++/**
++ * devm_pci_p2pdma_map_bar_range - map a driver-owned slice of a PCI BAR
++ * @dev: child device holding the managed mapping
++ * @provider: PCI function owning the BAR
++ * @bar: memory BAR index
++ * @offset: byte offset into the BAR
++ * @size: length of the slice in bytes
++ *
++ * The provider driver serializes registration and keeps the BAR stable
++ * until all mappings are released. No memory is added to the public pool.
++ */
++void *devm_pci_p2pdma_map_bar_range(struct device *dev, struct pci_dev *provider,
++				  int bar, u64 offset, size_t size)
++{
++	struct pci_p2pdma_pagemap *p2p_pgmap;
++	struct dev_pagemap *pgmap;
++	resource_size_t bar_size, start;
++	void *addr;
++	int ret;
++
++	if (dev->parent != &provider->dev || bar < 0 ||
++	    bar >= PCI_STD_NUM_BARS ||
++	    !(pci_resource_flags(provider, bar) & IORESOURCE_MEM))
++		return ERR_PTR(-EINVAL);
++
++	bar_size = pci_resource_len(provider, bar);
++	start = pci_resource_start(provider, bar) + offset;
++	if (!size || offset >= bar_size || size > bar_size - offset ||
++	    !IS_ALIGNED(start, memremap_compat_align()) ||
++	    !IS_ALIGNED(size, memremap_compat_align()))
++		return ERR_PTR(-EINVAL);
++
++	if (!provider->p2pdma) {
++		ret = pci_p2pdma_setup(provider);
++		if (ret)
++			return ERR_PTR(ret);
++	}
++
++	p2p_pgmap = devm_kzalloc(dev, sizeof(*p2p_pgmap), GFP_KERNEL);
++	if (!p2p_pgmap)
++		return ERR_PTR(-ENOMEM);
++
++	pgmap = &p2p_pgmap->pgmap;
++	pgmap->range.start = start;
++	pgmap->range.end = start + size - 1;
++	pgmap->nr_range = 1;
++	pgmap->type = MEMORY_DEVICE_PCI_P2PDMA;
++	p2p_pgmap->provider = provider;
++	p2p_pgmap->bus_offset = pci_bus_address(provider, bar) -
++		pci_resource_start(provider, bar);
++
++	addr = devm_memremap_pages(dev, pgmap);
++	if (IS_ERR(addr))
++		devm_kfree(dev, p2p_pgmap);
++	return addr;
++}
++EXPORT_SYMBOL_GPL(devm_pci_p2pdma_map_bar_range);
+ 
+ /*
+  * Note this function returns the parent PCI device with a
+@@ -864,6 +922,11 @@
+ 		type = xa_to_value(xa_load(&p2pdma->map_types,
+ 					   map_types_idx(client)));
+ 	rcu_read_unlock();
++	if (type == PCI_P2PDMA_MAP_UNKNOWN) {
++		int distance;
++
++		type = calc_map_type_and_dist(provider, client, &distance, false);
++	}
+ 	return type;
+ }
+ 
+@@ -874,7 +937,7 @@
+ 	int i;
+ 
+ 	for_each_sg(sg, s, nents, i) {
+-		s->dma_address = sg_phys(s) - p2p_pgmap->bus_offset;
++		s->dma_address = sg_phys(s) + p2p_pgmap->bus_offset;
+ 		sg_dma_len(s) = s->length;
+ 	}
+ 
+@@ -904,9 +967,10 @@
+ 	case PCI_P2PDMA_MAP_THRU_HOST_BRIDGE:
+ 		return dma_map_sg_attrs(dev, sg, nents, dir, attrs);
+ 	case PCI_P2PDMA_MAP_BUS_ADDR:
++		dev_info_once(dev, "PCI P2PDMA via peer BAR on %s\n",
++				    pci_name(p2p_pgmap->provider));
+ 		return __pci_p2pdma_map_sg(p2p_pgmap, dev, sg, nents);
+ 	default:
+-		WARN_ON_ONCE(1);
+ 		return 0;
+ 	}
+ }
+--- a/include/linux/pci-p2pdma.h
++++ b/include/linux/pci-p2pdma.h
+@@ -17,6 +17,8 @@
+ struct scatterlist;
+ 
+ #ifdef CONFIG_PCI_P2PDMA
++void *devm_pci_p2pdma_map_bar_range(struct device *dev, struct pci_dev *provider,
++				  int bar, u64 offset, size_t size);
+ int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar, size_t size,
+ 		u64 offset);
+ int pci_p2pdma_distance_many(struct pci_dev *provider, struct device **clients,
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -2909,6 +2909,7 @@
+ #define FOLL_SPLIT_PMD	0x20000	/* split huge pmd before returning */
+ #define FOLL_PIN	0x40000	/* pages must be released via unpin_user_page */
+ #define FOLL_FAST_ONLY	0x80000	/* gup_fast: prevent fall-back to slow gup */
++#define FOLL_PCI_P2PDMA	0x100000 /* allow PCI peer memory pages */
+ 
+ /*
+  * FOLL_PIN and FOLL_LONGTERM may be used in various combinations with each
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -127,6 +127,9 @@
+ __maybe_unused struct page *try_grab_compound_head(struct page *page,
+ 						   int refs, unsigned int flags)
+ {
++	if (unlikely(is_pci_p2pdma_page(page) && !(flags & FOLL_PCI_P2PDMA)))
++		return NULL;
++
+ 	if (flags & FOLL_GET)
+ 		return try_get_compound_head(page, refs);
+ 	else if (flags & FOLL_PIN) {
+@@ -208,6 +211,9 @@
+  */
+ bool __must_check try_grab_page(struct page *page, unsigned int flags)
+ {
++	if (unlikely(is_pci_p2pdma_page(page) && !(flags & FOLL_PCI_P2PDMA)))
++		return false;
++
+ 	WARN_ON_ONCE((flags & (FOLL_GET | FOLL_PIN)) == (FOLL_GET | FOLL_PIN));
+ 
+ 	if (flags & FOLL_GET)
+@@ -2885,7 +2891,8 @@
+ 
+ 	if (WARN_ON_ONCE(gup_flags & ~(FOLL_WRITE | FOLL_LONGTERM |
+ 				       FOLL_FORCE | FOLL_PIN | FOLL_GET |
+-				       FOLL_FAST_ONLY | FOLL_NOFAULT)))
++				       FOLL_FAST_ONLY | FOLL_NOFAULT |
++			       FOLL_PCI_P2PDMA)))
+ 		return -EINVAL;
+ 
+ 	if (gup_flags & FOLL_PIN)
+--- a/include/linux/uio.h
++++ b/include/linux/uio.h
+@@ -245,6 +245,9 @@
+ 		     loff_t start, size_t count);
+ ssize_t iov_iter_get_pages(struct iov_iter *i, struct page **pages,
+ 			size_t maxsize, unsigned maxpages, size_t *start);
++ssize_t iov_iter_get_pages_flags(struct iov_iter *i, struct page **pages,
++			       size_t maxsize, unsigned int maxpages,
++			       size_t *start, unsigned int gup_flags);
+ ssize_t iov_iter_get_pages_alloc(struct iov_iter *i, struct page ***pages,
+ 			size_t maxsize, size_t *start);
+ int iov_iter_npages(const struct iov_iter *i, int maxpages);
+--- a/lib/iov_iter.c
++++ b/lib/iov_iter.c
+@@ -1518,9 +1518,9 @@
+ 	return page;
+ }
+ 
+-ssize_t iov_iter_get_pages(struct iov_iter *i,
++ssize_t iov_iter_get_pages_flags(struct iov_iter *i,
+ 		   struct page **pages, size_t maxsize, unsigned maxpages,
+-		   size_t *start)
++		   size_t *start, unsigned int gup_flags)
+ {
+ 	size_t len;
+ 	int n, res;
+@@ -1531,7 +1531,6 @@
+ 		return 0;
+ 
+ 	if (likely(iter_is_iovec(i))) {
+-		unsigned int gup_flags = 0;
+ 		unsigned long addr;
+ 
+ 		if (iov_iter_rw(i) != WRITE)
+@@ -1560,6 +1559,11 @@
+ 	if (iov_iter_is_xarray(i))
+ 		return iter_xarray_get_pages(i, pages, maxsize, maxpages, start);
+ 	return -EFAULT;
++}
++ssize_t iov_iter_get_pages(struct iov_iter *i, struct page **pages,
++			   size_t maxsize, unsigned int maxpages, size_t *start)
++{
++	return iov_iter_get_pages_flags(i, pages, maxsize, maxpages, start, 0);
+ }
+ EXPORT_SYMBOL(iov_iter_get_pages);
+ 
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -1123,6 +1123,7 @@
+ 	ssize_t size, left;
+ 	unsigned len, i;
+ 	size_t offset;
++	unsigned int gup_flags = 0;
+ 	int ret = 0;
+ 
+ 	/*
+@@ -1133,7 +1134,11 @@
+ 	BUILD_BUG_ON(PAGE_PTRS_PER_BVEC < 2);
+ 	pages += entries_left * (PAGE_PTRS_PER_BVEC - 1);
+ 
+-	size = iov_iter_get_pages(iter, pages, LONG_MAX, nr_pages, &offset);
++	if (bio_op(bio) == REQ_OP_READ && bio->bi_bdev &&
++	    blk_queue_pci_p2pdma(bdev_get_queue(bio->bi_bdev)))
++		gup_flags = FOLL_PCI_P2PDMA;
++	size = iov_iter_get_pages_flags(iter, pages, LONG_MAX, nr_pages, &offset,
++				       gup_flags);
+ 	if (unlikely(size <= 0))
+ 		return size ? size : -EFAULT;
+ 
+@@ -1141,6 +1146,21 @@
+ 		struct page *page = pages[i];
+ 
+ 		len = min_t(size_t, PAGE_SIZE - offset, left);
++
++		/* 5.15 NVMe maps a whole request using its first page's pgmap. */
++		if (bio->bi_vcnt) {
++			struct page *first = bio->bi_io_vec[0].bv_page;
++
++			if (is_pci_p2pdma_page(first) != is_pci_p2pdma_page(page) ||
++			    (is_pci_p2pdma_page(page) && first->pgmap != page->pgmap)) {
++				bio_put_pages(pages + i, left, offset);
++				ret = -EINVAL;
++				break;
++			}
++		}
++		if (is_pci_p2pdma_page(page))
++			bio->bi_opf |= REQ_NOMERGE;
++
+ 		if (bio_op(bio) == REQ_OP_ZONE_APPEND)
+ 			ret = bio_iov_add_zone_append_page(bio, page, len,
+ 					offset);
+@@ -1345,7 +1365,8 @@
+ 	struct bvec_iter_all iter_all;
+ 
+ 	bio_for_each_segment_all(bvec, bio, iter_all) {
+-		set_page_dirty_lock(bvec->bv_page);
++		if (!is_pci_p2pdma_page(bvec->bv_page))
++			set_page_dirty_lock(bvec->bv_page);
+ 	}
+ }
+ 
+@@ -1393,7 +1414,7 @@
+ 	struct bvec_iter_all iter_all;
+ 
+ 	bio_for_each_segment_all(bvec, bio, iter_all) {
+-		if (!PageDirty(bvec->bv_page))
++		if (!is_pci_p2pdma_page(bvec->bv_page) && !PageDirty(bvec->bv_page))
+ 			goto defer;
+ 	}
+ 

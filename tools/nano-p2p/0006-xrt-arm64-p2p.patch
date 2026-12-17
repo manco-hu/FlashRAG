@@ -1,0 +1,20 @@
+--- a/core/pcie/driver/linux/xocl/userpf/xocl_drm.c
++++ b/core/pcie/driver/linux/xocl/userpf/xocl_drm.c
+@@ -92,6 +92,17 @@
+ 	vma->vm_flags |= mm->def_flags;
+ 	vma->vm_pgoff = 0;
+ 
++#ifdef CONFIG_ARM64
++	/* Match MEMORY_DEVICE_PCI_P2PDMA in memremap_pages(). The
++	 * ordinary shmem path below would create a cacheable BAR alias.
++	 */
++	if (xocl_bo_p2p(xobj)) {
++		vma->vm_page_prot = pgprot_noncached(vm_get_page_prot(vma->vm_flags));
++		pr_info_once("xocl: ARM64 P2P BAR mapped as Device-nGnRnE\n");
++		return 0;
++	}
++#endif
++
+ 	/* Override pgprot_writecombine() mapping setup by
+ 	 * drm_gem_mmap()
+ 	 * which results in very poor read performance
